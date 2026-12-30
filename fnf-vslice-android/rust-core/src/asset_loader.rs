@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{BufReader, Cursor, Read};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use zip::ZipArchive;
 
 use png::{ColorType, Decoder, Transformations};
 use quick_xml::events::Event;
@@ -101,6 +104,7 @@ pub enum AssetError {
     Json(serde_json::Error),
     Xml(String),
     Png(String),
+    Zip(String),
 }
 
 impl std::fmt::Display for AssetError {
@@ -113,6 +117,7 @@ impl std::fmt::Display for AssetError {
             AssetError::Json(e) => write!(f, "JSON parse error: {}", e),
             AssetError::Xml(e) => write!(f, "XML Sparrow parse error: {}", e),
             AssetError::Png(e) => write!(f, "PNG decode error: {}", e),
+            AssetError::Zip(e) => write!(f, "APK/ZIP error: {}", e),
         }
     }
 }
@@ -368,6 +373,228 @@ pub struct AssetScanSummary {
 }
 
 // ---------------------------------------------------------------------------
+// Direct Read-Only APK / Split-APK (App Bundle) ZIP Asset Registry
+// ---------------------------------------------------------------------------
+struct MountedApk {
+    label: String,
+    archive: ZipArchive<File>,
+    /// Index O(1) lowercase relative path -> exact ZIP entry name inside APK
+    entry_index: HashMap<String, String>,
+}
+
+static APK_ARCHIVES: OnceLock<Mutex<Vec<MountedApk>>> = OnceLock::new();
+
+fn apk_store() -> &'static Mutex<Vec<MountedApk>> {
+    APK_ARCHIVES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn normalize_rel_key(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    while let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
+    }
+    s
+}
+
+fn build_entry_index(archive: &mut ZipArchive<File>) -> HashMap<String, String> {
+    let mut map = HashMap::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            if entry.is_dir() {
+                continue;
+            }
+            let name = entry.name().to_string();
+            let norm = normalize_rel_key(&name).to_ascii_lowercase();
+            // Hanya indeks file aset / data di bawah assets/ agar lookup cepat dan hemat RAM
+            if norm.starts_with("assets/") {
+                map.insert(norm, name);
+            }
+        }
+    }
+    map
+}
+
+pub fn clear_apk_sources() {
+    if let Ok(mut guard) = apk_store().lock() {
+        guard.clear();
+        log_info("APK/Split-APK registry cleared");
+    }
+}
+
+pub fn add_apk_path(path: &str) -> Result<usize, AssetError> {
+    let file = File::open(path).map_err(|e| {
+        let msg = format!("Gagal membuka APK '{}': {}", path, e);
+        log_error(&msg);
+        AssetError::Io(e)
+    })?;
+    add_apk_file(file, path)
+}
+
+#[cfg(unix)]
+pub fn add_apk_fd(fd: std::os::unix::io::RawFd, label: &str) -> Result<usize, AssetError> {
+    use std::os::unix::io::FromRawFd;
+    if fd < 0 {
+        let msg = format!("FD APK tidak valid ({}) untuk '{}'", fd, label);
+        log_error(&msg);
+        return Err(AssetError::Zip(msg));
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    add_apk_file(file, label)
+}
+
+fn add_apk_file(file: File, label: &str) -> Result<usize, AssetError> {
+    let mut archive = ZipArchive::new(file).map_err(|e| {
+        let msg = format!("Gagal parse arsip ZIP/APK '{}': {}", label, e);
+        log_error(&msg);
+        AssetError::Zip(msg)
+    })?;
+    let entry_index = build_entry_index(&mut archive);
+    let count = entry_index.len();
+    if let Ok(mut guard) = apk_store().lock() {
+        guard.push(MountedApk {
+            label: label.to_string(),
+            archive,
+            entry_index,
+        });
+    }
+    log_info(&format!("Mounted APK '{}' ({} indexed assets/)", label, count));
+    Ok(count)
+}
+
+pub fn has_apk_sources() -> bool {
+    apk_store()
+        .lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(false)
+}
+
+pub fn apk_sources_summary() -> String {
+    let guard = match apk_store().lock() {
+        Ok(g) => g,
+        Err(_) => return "APK lock error".to_string(),
+    };
+    if guard.is_empty() {
+        return "0 APK mounted".to_string();
+    }
+    let total_entries: usize = guard.iter().map(|a| a.entry_index.len()).sum();
+    let names: Vec<String> = guard
+        .iter()
+        .map(|a| {
+            Path::new(&a.label)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&a.label)
+                .to_string()
+        })
+        .collect();
+    format!("{} APK ({} assets): {}", guard.len(), total_entries, names.join(", "))
+}
+
+fn candidate_apk_keys(rel_path: &str) -> Vec<String> {
+    let norm = normalize_rel_key(rel_path).to_ascii_lowercase();
+    let mut keys = Vec::with_capacity(3);
+    if norm.starts_with("assets/") {
+        keys.push(norm.clone());
+    } else {
+        keys.push(format!("assets/{}", norm));
+        if !norm.starts_with("shared/") {
+            keys.push(format!("assets/shared/{}", norm));
+        }
+        keys.push(norm);
+    }
+    keys
+}
+
+pub fn has_apk_asset(rel_path: &str) -> bool {
+    let keys = candidate_apk_keys(rel_path);
+    let guard = match apk_store().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    for apk in guard.iter() {
+        for k in &keys {
+            if apk.entry_index.contains_key(k) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Baca file aset langsung dari base.apk / split_*.apk secara on-the-fly ke Vec<u8>
+/// tanpa mengekstraknya ke penyimpanan HP.
+pub fn read_apk_asset_bytes(rel_path: &str) -> Option<Vec<u8>> {
+    let keys = candidate_apk_keys(rel_path);
+    let mut guard = match apk_store().lock() {
+        Ok(g) => g,
+        Err(_) => return None,
+    };
+    for apk in guard.iter_mut() {
+        let matched_name = keys
+            .iter()
+            .find_map(|k| apk.entry_index.get(k).cloned());
+        if let Some(zip_name) = matched_name {
+            match apk.archive.by_name(&zip_name) {
+                Ok(mut entry) => {
+                    let mut buf = Vec::with_capacity(entry.size() as usize);
+                    if let Err(e) = entry.read_to_end(&mut buf) {
+                        log_error(&format!(
+                            "Gagal membaca '{}' dari APK '{}': {}",
+                            zip_name, apk.label, e
+                        ));
+                        continue;
+                    }
+                    return Some(buf);
+                }
+                Err(e) => {
+                    log_error(&format!(
+                        "Entry '{}' gagal dibuka di APK '{}': {}",
+                        zip_name, apk.label, e
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_apk_archives(summary: &mut AssetScanSummary) {
+    let guard = match apk_store().lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    for apk in guard.iter() {
+        for name in apk.entry_index.values() {
+            let lower = name.to_ascii_lowercase();
+            let rel = name
+                .strip_prefix("assets/")
+                .unwrap_or(name.as_str())
+                .to_string();
+            if lower.ends_with(".json") {
+                summary.json_count += 1;
+                if summary.sample_chart.is_none() && lower.contains("chart") {
+                    summary.sample_chart = Some(rel);
+                } else if summary.sample_character.is_none() && lower.contains("character") {
+                    summary.sample_character = Some(rel);
+                } else if summary.sample_stage.is_none() && lower.contains("stage") {
+                    summary.sample_stage = Some(rel);
+                }
+            } else if lower.ends_with(".xml") {
+                summary.xml_count += 1;
+                if summary.sample_atlas.is_none() {
+                    summary.sample_atlas = Some(rel);
+                }
+            } else if lower.ends_with(".png") {
+                summary.png_count += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Polymod-Aware AssetLoader
 // ---------------------------------------------------------------------------
 pub struct AssetLoader<'a> {
@@ -401,7 +628,7 @@ impl<'a> AssetLoader<'a> {
     }
 
     pub fn exists(&self) -> bool {
-        self.root_dir.is_dir()
+        has_apk_sources() || self.root_dir.is_dir()
     }
 
     pub fn ensure_exists(&self) -> Result<(), AssetError> {
@@ -545,9 +772,15 @@ impl<'a> AssetLoader<'a> {
             exists: true,
             ..Default::default()
         };
-        Self::walk_dir(self.root_dir, self.root_dir, &mut summary);
+        if has_apk_sources() {
+            scan_apk_archives(&mut summary);
+        }
+        if self.root_dir.is_dir() {
+            Self::walk_dir(self.root_dir, self.root_dir, &mut summary);
+        }
         log_info(&format!(
-            "BYOA scan OK ({}): json={}, xml={}, png={}",
+            "BYOA scan OK (apk={}, dir={}): json={}, xml={}, png={}",
+            apk_sources_summary(),
             self.root_dir.display(),
             summary.json_count,
             summary.xml_count,
@@ -604,75 +837,169 @@ impl<'a> AssetLoader<'a> {
         }
     }
 
+    fn resolve_mod_candidates<P: AsRef<Path>>(&self, rel_path: P) -> Vec<PathBuf> {
+        let rel = rel_path.as_ref();
+        let mut out = Vec::with_capacity(self.active_mods.len());
+        if let Some(mods_root) = self.mods_dir {
+            for mod_name in self.active_mods {
+                let candidate = mods_root.join(mod_name).join(rel);
+                if candidate.is_file() {
+                    out.push(candidate);
+                }
+            }
+        }
+        out
+    }
+
+    /// Baca file aset dengan prioritas: mods/ -> APK/Split-APK -> folder assets/ lokal.
+    #[allow(dead_code)]
+    pub fn read_asset_bytes<P: AsRef<Path>>(&self, rel_path: P) -> Result<Vec<u8>, AssetError> {
+        let rel = rel_path.as_ref();
+        let rel_str = rel.to_string_lossy();
+        for path in self.resolve_mod_candidates(rel) {
+            if let Ok(bytes) = fs::read(&path) {
+                return Ok(bytes);
+            }
+        }
+        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+            return Ok(bytes);
+        }
+        let disk = self.root_dir.join(rel);
+        fs::read(&disk).map_err(|e| {
+            log_warn(&format!("Aset tidak ditemukan '{}': {}", rel_str, e));
+            AssetError::Io(e)
+        })
+    }
+
     // -----------------------------------------------------------------------
     // JSON Parsers dengan Auto-Fallback jika file mod rusak/tidak lengkap
     // -----------------------------------------------------------------------
     pub fn load_song_chart<P: AsRef<Path>>(&self, rel_path: P) -> Result<SongChart, AssetError> {
-        let candidates = self.resolve_candidates(&rel_path);
-        if candidates.is_empty() {
-            return Err(AssetError::MissingAssetsDir(self.root_dir.join(rel_path)));
-        }
+        let rel = rel_path.as_ref();
+        let rel_str = rel.to_string_lossy();
         let mut last_err = None;
-        for path in candidates {
+        for path in self.resolve_mod_candidates(rel) {
             match File::open(&path)
                 .map_err(AssetError::Io)
                 .and_then(|f| serde_json::from_reader::<_, SongChart>(BufReader::new(f)).map_err(AssetError::Json))
             {
                 Ok(chart) => {
-                    log_info(&format!("Parsed chart '{}'", path.display()));
+                    log_info(&format!("Parsed mod chart '{}'", path.display()));
                     return Ok(chart);
                 }
                 Err(e) => {
-                    log_warn(&format!("Chart gagal/rusak '{}', mencoba fallback: {}", path.display(), e));
+                    log_warn(&format!("Chart mod gagal/rusak '{}', fallback: {}", path.display(), e));
                     last_err = Some(e);
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(self.root_dir.join(rel_path))))
+        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+            match serde_json::from_slice::<SongChart>(&bytes).map_err(AssetError::Json) {
+                Ok(chart) => {
+                    log_info(&format!("Parsed APK chart '{}'", rel_str));
+                    return Ok(chart);
+                }
+                Err(e) => {
+                    log_error(&format!("Chart APK rusak '{}': {}", rel_str, e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let disk = self.root_dir.join(rel);
+        if disk.is_file() {
+            match File::open(&disk)
+                .map_err(AssetError::Io)
+                .and_then(|f| serde_json::from_reader::<_, SongChart>(BufReader::new(f)).map_err(AssetError::Json))
+            {
+                Ok(chart) => {
+                    log_info(&format!("Parsed disk chart '{}'", disk.display()));
+                    return Ok(chart);
+                }
+                Err(e) => {
+                    log_warn(&format!("Chart disk gagal '{}': {}", disk.display(), e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(disk)))
     }
 
     #[allow(dead_code)]
     pub fn load_character<P: AsRef<Path>>(&self, rel_path: P) -> Result<CharacterData, AssetError> {
-        let candidates = self.resolve_candidates(&rel_path);
+        let rel = rel_path.as_ref();
+        let rel_str = rel.to_string_lossy();
         let mut last_err = None;
-        for path in candidates {
+        for path in self.resolve_mod_candidates(rel) {
             match File::open(&path)
                 .map_err(AssetError::Io)
                 .and_then(|f| serde_json::from_reader::<_, CharacterData>(BufReader::new(f)).map_err(AssetError::Json))
             {
-                Ok(character) => {
-                    log_info(&format!("Parsed character '{}' from '{}'", character.name, path.display()));
-                    return Ok(character);
-                }
+                Ok(character) => return Ok(character),
                 Err(e) => {
-                    log_warn(&format!("Character gagal '{}', mencoba fallback: {}", path.display(), e));
+                    log_warn(&format!("Character mod gagal '{}', fallback: {}", path.display(), e));
                     last_err = Some(e);
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(self.root_dir.join(rel_path))))
+        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+            match serde_json::from_slice::<CharacterData>(&bytes).map_err(AssetError::Json) {
+                Ok(character) => return Ok(character),
+                Err(e) => {
+                    log_error(&format!("Character APK rusak '{}': {}", rel_str, e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let disk = self.root_dir.join(rel);
+        if disk.is_file() {
+            match File::open(&disk)
+                .map_err(AssetError::Io)
+                .and_then(|f| serde_json::from_reader::<_, CharacterData>(BufReader::new(f)).map_err(AssetError::Json))
+            {
+                Ok(character) => return Ok(character),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(disk)))
     }
 
     #[allow(dead_code)]
     pub fn load_stage<P: AsRef<Path>>(&self, rel_path: P) -> Result<StageData, AssetError> {
-        let candidates = self.resolve_candidates(&rel_path);
+        let rel = rel_path.as_ref();
+        let rel_str = rel.to_string_lossy();
         let mut last_err = None;
-        for path in candidates {
+        for path in self.resolve_mod_candidates(rel) {
             match File::open(&path)
                 .map_err(AssetError::Io)
                 .and_then(|f| serde_json::from_reader::<_, StageData>(BufReader::new(f)).map_err(AssetError::Json))
             {
-                Ok(stage) => {
-                    log_info(&format!("Parsed stage '{}' from '{}'", stage.name, path.display()));
-                    return Ok(stage);
-                }
+                Ok(stage) => return Ok(stage),
                 Err(e) => {
-                    log_warn(&format!("Stage gagal '{}', mencoba fallback: {}", path.display(), e));
+                    log_warn(&format!("Stage mod gagal '{}', fallback: {}", path.display(), e));
                     last_err = Some(e);
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(self.root_dir.join(rel_path))))
+        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+            match serde_json::from_slice::<StageData>(&bytes).map_err(AssetError::Json) {
+                Ok(stage) => return Ok(stage),
+                Err(e) => {
+                    log_error(&format!("Stage APK rusak '{}': {}", rel_str, e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let disk = self.root_dir.join(rel);
+        if disk.is_file() {
+            match File::open(&disk)
+                .map_err(AssetError::Io)
+                .and_then(|f| serde_json::from_reader::<_, StageData>(BufReader::new(f)).map_err(AssetError::Json))
+            {
+                Ok(stage) => return Ok(stage),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(disk)))
     }
 
     // -----------------------------------------------------------------------
@@ -682,23 +1009,47 @@ impl<'a> AssetLoader<'a> {
         &self,
         rel_path: P,
     ) -> Result<SparrowAtlas, AssetError> {
-        let candidates = self.resolve_candidates(&rel_path);
+        let rel = rel_path.as_ref();
+        let rel_str = rel.to_string_lossy();
         let mut last_err = None;
-        for path in candidates {
+        for path in self.resolve_mod_candidates(rel) {
             match Self::parse_sparrow_file(&path) {
                 Ok(atlas) => return Ok(atlas),
                 Err(e) => {
-                    log_warn(&format!("Atlas XML gagal/rusak '{}', mencoba fallback: {}", path.display(), e));
+                    log_warn(&format!("Atlas XML mod gagal '{}', fallback: {}", path.display(), e));
                     last_err = Some(e);
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(self.root_dir.join(rel_path))))
+        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+            match Self::parse_sparrow_reader(BufReader::new(Cursor::new(bytes))) {
+                Ok(atlas) => return Ok(atlas),
+                Err(e) => {
+                    log_error(&format!("Atlas XML APK rusak '{}': {}", rel_str, e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let disk = self.root_dir.join(rel);
+        if disk.is_file() {
+            match Self::parse_sparrow_file(&disk) {
+                Ok(atlas) => return Ok(atlas),
+                Err(e) => {
+                    log_warn(&format!("Atlas XML disk gagal '{}': {}", disk.display(), e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(disk)))
     }
 
     fn parse_sparrow_file(path: &Path) -> Result<SparrowAtlas, AssetError> {
         let file = File::open(path)?;
-        let mut reader = Reader::from_reader(BufReader::new(file));
+        Self::parse_sparrow_reader(BufReader::new(file))
+    }
+
+    fn parse_sparrow_reader<R: std::io::BufRead>(input: R) -> Result<SparrowAtlas, AssetError> {
+        let mut reader = Reader::from_reader(input);
         reader.trim_text(true);
 
         let mut buf = Vec::with_capacity(4096);
@@ -789,24 +1140,47 @@ impl<'a> AssetLoader<'a> {
         &self,
         rel_path: P,
     ) -> Result<GlTexture, AssetError> {
-        let candidates = self.resolve_candidates(&rel_path);
+        let rel = rel_path.as_ref();
+        let rel_str = rel.to_string_lossy();
         let mut last_err = None;
-        for path in candidates {
+        for path in self.resolve_mod_candidates(rel) {
             match self.upload_png_file_gl(&path) {
                 Ok(tex) => return Ok(tex),
                 Err(e) => {
-                    log_warn(&format!("Tekstur PNG gagal/rusak '{}', mencoba fallback: {}", path.display(), e));
+                    log_warn(&format!("Tekstur PNG mod gagal '{}', fallback: {}", path.display(), e));
                     last_err = Some(e);
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(self.root_dir.join(rel_path))))
+        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+            match self.upload_png_reader_gl(Cursor::new(bytes)) {
+                Ok(tex) => return Ok(tex),
+                Err(e) => {
+                    log_error(&format!("Tekstur PNG APK rusak '{}': {}", rel_str, e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let disk = self.root_dir.join(rel);
+        if disk.is_file() {
+            match self.upload_png_file_gl(&disk) {
+                Ok(tex) => return Ok(tex),
+                Err(e) => {
+                    log_warn(&format!("Tekstur PNG disk gagal '{}': {}", disk.display(), e));
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AssetError::MissingAssetsDir(disk)))
     }
 
     fn upload_png_file_gl(&self, path: &Path) -> Result<GlTexture, AssetError> {
         let file = File::open(path)?;
+        self.upload_png_reader_gl(file)
+    }
 
-        let mut decoder = Decoder::new(BufReader::new(file));
+    fn upload_png_reader_gl<R: Read>(&self, input: R) -> Result<GlTexture, AssetError> {
+        let mut decoder = Decoder::new(BufReader::new(input));
         decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
         let mut reader = decoder
             .read_info()

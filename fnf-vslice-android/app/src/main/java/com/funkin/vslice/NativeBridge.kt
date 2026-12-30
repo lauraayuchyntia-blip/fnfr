@@ -9,6 +9,10 @@ object NativeBridge {
     external fun nativeTakeFatalError(): String?
     external fun nativeInit(): String
     external fun nativeSetAssetsDir(path: String)
+    external fun nativeClearApkSources()
+    external fun nativeAddApkPath(apkPath: String): Boolean
+    external fun nativeAddApkFd(fd: Int, label: String): Boolean
+    external fun nativeGetApkSourcesSummary(): String
     external fun nativeScanAssets(): String
     external fun nativeSetModsDir(path: String)
     external fun nativeScanMods(): String
