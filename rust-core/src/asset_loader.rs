@@ -460,7 +460,9 @@ fn add_apk_file(file: File, label: &str) -> Result<usize, AssetError> {
             entry_index,
         });
     }
-    log_info(&format!("Mounted APK '{}' ({} indexed assets/)", label, count));
+    let m = format!("Mounted APK '{}' ({} indexed assets/)", label, count);
+    log_info(&m);
+    crate::logger::log_info(&m);
     Ok(count)
 }
 
@@ -778,14 +780,16 @@ impl<'a> AssetLoader<'a> {
         if self.root_dir.is_dir() {
             Self::walk_dir(self.root_dir, self.root_dir, &mut summary);
         }
-        log_info(&format!(
+        let scan_msg = format!(
             "BYOA scan OK (apk={}, dir={}): json={}, xml={}, png={}",
             apk_sources_summary(),
             self.root_dir.display(),
             summary.json_count,
             summary.xml_count,
             summary.png_count
-        ));
+        );
+        log_info(&scan_msg);
+        crate::logger::log_info(&scan_msg);
         Ok(summary)
     }
 

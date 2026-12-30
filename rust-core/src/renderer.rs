@@ -197,10 +197,12 @@ fn log_info(msg: &str) {
 
 fn log_warn(msg: &str) {
     log_msg(ANDROID_LOG_WARN, msg);
+    crate::logger::log_warn(msg);
 }
 
 fn log_error(msg: &str) {
     log_msg(ANDROID_LOG_ERROR, msg);
+    crate::logger::log_error(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +789,7 @@ impl Renderer {
         }
 
         log_info("GLES 3.0 optimized renderer initialized (96 MB LRU VRAM cap, 512-quad batch)");
+        crate::logger::log_info("GLES 3.0 renderer initialized OK");
     }
 
     pub fn resize(&mut self, width: i32, height: i32) {
@@ -862,11 +865,13 @@ impl Renderer {
             glClear(GL_COLOR_BUFFER_BIT);
         }
 
+        let has_apk = crate::asset_loader::has_apk_sources();
         let dir = match assets_dir {
-            Some(d) if d.is_dir() => d,
+            Some(d) if d.is_dir() || has_apk => d,
+            _ if has_apk => Path::new(""),
             _ => {
                 if !self.missing_assets_warned {
-                    log_warn("BYOA assets belum tersedia; renderer menjaga layar hitam aman.");
+                    log_warn("BYOA assets/APK belum tersedia; renderer menjaga layar hitam aman.");
                     self.missing_assets_warned = true;
                 }
                 return;

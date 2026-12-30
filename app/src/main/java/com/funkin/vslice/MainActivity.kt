@@ -69,6 +69,7 @@ class MainActivity : AppCompatActivity() {
             val apkResult = AssetBridge.mountFromInstalledPackage(this)
             if (apkResult.mounted) {
                 Log.i(TAG, "BYOA APK mounted (${apkResult.apkCount} file): ${apkResult.sourceLabel} -> ${apkResult.summary}")
+                appendInfoLog("BYOA APK mounted (${apkResult.apkCount}): ${apkResult.sourceLabel} -> ${apkResult.summary}")
             } else {
                 appendKotlinCrashLog("BYOA APK fallback: ${apkResult.errorMessage ?: "tidak ditemukan"}", RuntimeException("me.funkin.fnf not mounted"))
                 val diskScan = NativeBridge.nativeScanAssets()
@@ -148,6 +149,14 @@ class MainActivity : AppCompatActivity() {
             if (thread.name != "main" && previous != null) {
                 Log.e(TAG, "Background crash captured to ${crashLogFile.absolutePath}")
             }
+        }
+    }
+
+    private fun appendInfoLog(msg: String) {
+        try {
+            crashLogFile.parentFile?.mkdirs()
+            crashLogFile.appendText("[${System.currentTimeMillis() / 1000}] [INFO] $msg\n")
+        } catch (_: Exception) {
         }
     }
 
