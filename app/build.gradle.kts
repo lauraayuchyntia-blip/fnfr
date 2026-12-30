@@ -77,6 +77,10 @@ android {
         }
     }
 
+    androidResources {
+        noCompress += listOf("ogg")
+    }
+
     lint {
         disable += setOf("ExpiredTargetSdkVersion")
         abortOnError = false

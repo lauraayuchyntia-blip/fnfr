@@ -38,6 +38,7 @@ jobs:
             "build-tools;34.0.0" \
             "ndk;${NDK_VERSION}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain (arm64-v8a & armeabi-v7a only)
         uses: dtolnay/rust-toolchain@stable
@@ -90,6 +91,27 @@ jobs:
             echo "KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
           fi
+
+      - name: Clone & bundle official FNF assets (depth 1, not committed)
+        run: |
+          rm -rf /tmp/funkin_assets app/src/main/assets
+          mkdir -p app/src/main/assets
+          git clone --depth 1 https://github.com/FunkinCrew/funkin.assets.git /tmp/funkin_assets
+          rsync -a \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='exclude' \
+            --exclude='*.fla' \
+            --exclude='*.psd' \
+            --exclude='*.xfl' \
+            --exclude='*.md' \
+            --exclude='LICENSE*' \
+            --exclude='README*' \
+            /tmp/funkin_assets/ app/src/main/assets/
+          rm -rf /tmp/funkin_assets
+          echo "=== Bundled app/src/main/assets/ ==="
+          ls -la app/src/main/assets/
+          du -sh app/src/main/assets/
 
       - name: Set up Gradle 8.5
         uses: gradle/actions/setup-gradle@v4

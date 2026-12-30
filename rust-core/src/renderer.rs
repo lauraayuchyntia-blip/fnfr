@@ -865,7 +865,7 @@ impl Renderer {
             glClear(GL_COLOR_BUFFER_BIT);
         }
 
-        let has_apk = crate::asset_loader::has_apk_sources();
+        let has_apk = crate::asset_loader::has_aasset_manager();
         let dir = match assets_dir {
             Some(d) if d.is_dir() || has_apk => d,
             _ if has_apk => Path::new(""),
@@ -1240,7 +1240,7 @@ impl Renderer {
             ));
         }
 
-        if !loader.resolve(rel_path).is_file() {
+        if !loader.has_asset(rel_path) {
             return None;
         }
 
@@ -1282,7 +1282,7 @@ impl Renderer {
             return entry.get_frame(prefix, anim_index);
         }
 
-        if !loader.resolve(xml_path).is_file() {
+        if !loader.has_asset(xml_path) {
             return None;
         }
 

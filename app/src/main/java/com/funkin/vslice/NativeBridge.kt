@@ -1,5 +1,7 @@
 package com.funkin.vslice
 
+import android.content.res.AssetManager
+
 object NativeBridge {
     init {
         System.loadLibrary("fnf_core")
@@ -8,11 +10,8 @@ object NativeBridge {
     external fun nativeInitLogger(logFilePath: String)
     external fun nativeTakeFatalError(): String?
     external fun nativeInit(): String
+    external fun nativeSetAssetManager(assetManager: AssetManager): Boolean
     external fun nativeSetAssetsDir(path: String)
-    external fun nativeClearApkSources()
-    external fun nativeAddApkPath(apkPath: String): Boolean
-    external fun nativeAddApkFd(fd: Int, label: String): Boolean
-    external fun nativeGetApkSourcesSummary(): String
     external fun nativeScanAssets(): String
     external fun nativeSetModsDir(path: String)
     external fun nativeScanMods(): String

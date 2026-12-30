@@ -138,70 +138,18 @@ pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeSetAssetsDir(
 
 
 #[no_mangle]
-pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeClearApkSources(
-    _env: JNIEnv,
-    _class: JClass,
-) {
-    asset_loader::clear_apk_sources();
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeAddApkPath(
+pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeSetAssetManager(
     mut env: JNIEnv,
     _class: JClass,
-    apk_path: JString,
+    asset_manager: jni::objects::JObject,
 ) -> jboolean {
-    let path: String = match env.get_string(&apk_path) {
-        Ok(s) => s.into(),
-        Err(_) => return JNI_FALSE,
-    };
-    match asset_loader::add_apk_path(&path) {
+    match asset_loader::set_asset_manager(&mut env, asset_manager) {
         Ok(_) => JNI_TRUE,
         Err(e) => {
-            asset_loader::log_error(&format!("nativeAddApkPath gagal: {}", e));
+            asset_loader::log_error(&format!("nativeSetAssetManager gagal: {}", e));
             JNI_FALSE
         }
     }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeAddApkFd(
-    mut env: JNIEnv,
-    _class: JClass,
-    fd: jint,
-    label: JString,
-) -> jboolean {
-    let lbl: String = env
-        .get_string(&label)
-        .ok()
-        .map(|s| s.into())
-        .unwrap_or_else(|| format!("fd:{}", fd));
-    #[cfg(unix)]
-    {
-        match asset_loader::add_apk_fd(fd as std::os::unix::io::RawFd, &lbl) {
-            Ok(_) => JNI_TRUE,
-            Err(e) => {
-                asset_loader::log_error(&format!("nativeAddApkFd gagal: {}", e));
-                JNI_FALSE
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (fd, lbl);
-        JNI_FALSE
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeGetApkSourcesSummary(
-    env: JNIEnv,
-    _class: JClass,
-) -> jstring {
-    let summary = asset_loader::apk_sources_summary();
-    env.new_string(summary)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -216,7 +164,7 @@ pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeScanAssets(
 
     let dir = match assets_dir {
         Some(d) => d,
-        None if asset_loader::has_apk_sources() => PathBuf::new(),
+        None if asset_loader::has_aasset_manager() => PathBuf::new(),
         None => {
             let msg = "BYOA assets path/APK belum di-set oleh Kotlin";
             asset_loader::log_error(msg);
@@ -814,8 +762,8 @@ pub extern "system" fn Java_com_funkin_vslice_NativeBridge_nativeResolveAssetPat
                     let p = loader.resolve(&rel);
                     if p.is_file() {
                         p.to_string_lossy().into_owned()
-                    } else if asset_loader::has_apk_asset(&rel) {
-                        format!("apk://{}", rel)
+                    } else if asset_loader::has_aasset(&rel) {
+                        format!("asset://{}", rel)
                     } else {
                         p.to_string_lossy().into_owned()
                     }

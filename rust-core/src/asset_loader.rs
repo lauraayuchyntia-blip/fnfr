@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Read};
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use zip::ZipArchive;
 
 use png::{ColorType, Decoder, Transformations};
 use quick_xml::events::Event;
@@ -104,7 +103,6 @@ pub enum AssetError {
     Json(serde_json::Error),
     Xml(String),
     Png(String),
-    Zip(String),
 }
 
 impl std::fmt::Display for AssetError {
@@ -117,7 +115,6 @@ impl std::fmt::Display for AssetError {
             AssetError::Json(e) => write!(f, "JSON parse error: {}", e),
             AssetError::Xml(e) => write!(f, "XML Sparrow parse error: {}", e),
             AssetError::Png(e) => write!(f, "PNG decode error: {}", e),
-            AssetError::Zip(e) => write!(f, "APK/ZIP error: {}", e),
         }
     }
 }
@@ -373,19 +370,103 @@ pub struct AssetScanSummary {
 }
 
 // ---------------------------------------------------------------------------
-// Direct Read-Only APK / Split-APK (App Bundle) ZIP Asset Registry
+// Android NDK AAssetManager (streaming langsung dari assets/ internal APK)
 // ---------------------------------------------------------------------------
-struct MountedApk {
-    label: String,
-    archive: ZipArchive<File>,
-    /// Index O(1) lowercase relative path -> exact ZIP entry name inside APK
-    entry_index: HashMap<String, String>,
+#[repr(C)]
+struct AAssetManager {
+    _private: [u8; 0],
 }
 
-static APK_ARCHIVES: OnceLock<Mutex<Vec<MountedApk>>> = OnceLock::new();
+#[repr(C)]
+struct AAsset {
+    _private: [u8; 0],
+}
 
-fn apk_store() -> &'static Mutex<Vec<MountedApk>> {
-    APK_ARCHIVES.get_or_init(|| Mutex::new(Vec::new()))
+#[repr(C)]
+struct AAssetDir {
+    _private: [u8; 0],
+}
+
+#[allow(dead_code)]
+const AASSET_MODE_STREAMING: c_int = 2;
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+extern "C" {
+    fn AAssetManager_fromJava(env: *mut c_void, asset_manager: *mut c_void) -> *mut AAssetManager;
+    fn AAssetManager_open(
+        mgr: *mut AAssetManager,
+        filename: *const c_char,
+        mode: c_int,
+    ) -> *mut AAsset;
+    fn AAssetManager_openDir(mgr: *mut AAssetManager, dir_name: *const c_char) -> *mut AAssetDir;
+    fn AAsset_read(asset: *mut AAsset, buf: *mut c_void, count: usize) -> c_int;
+    fn AAsset_close(asset: *mut AAsset);
+    fn AAssetDir_getNextFileName(asset_dir: *mut AAssetDir) -> *const c_char;
+    fn AAssetDir_close(asset_dir: *mut AAssetDir);
+}
+
+struct StoredAssetManager {
+    _global_ref: jni::objects::GlobalRef,
+    raw_ptr: usize,
+}
+
+static ASSET_MANAGER: OnceLock<Mutex<Option<StoredAssetManager>>> = OnceLock::new();
+
+fn am_store() -> &'static Mutex<Option<StoredAssetManager>> {
+    ASSET_MANAGER.get_or_init(|| Mutex::new(None))
+}
+
+/// Simpan GlobalRef ke android.content.res.AssetManager dan konversi via NDK AAssetManager_fromJava.
+pub fn set_asset_manager(
+    env: &mut jni::JNIEnv,
+    asset_manager: jni::objects::JObject,
+) -> Result<(), String> {
+    if asset_manager.is_null() {
+        return Err("AssetManager null dari Kotlin".to_string());
+    }
+    let global_ref = env
+        .new_global_ref(&asset_manager)
+        .map_err(|e| format!("Gagal membuat GlobalRef AssetManager: {}", e))?;
+
+    #[cfg(target_os = "android")]
+    let raw_ptr = unsafe {
+        let mgr = AAssetManager_fromJava(
+            env.get_raw() as *mut c_void,
+            global_ref.as_obj().as_raw() as *mut c_void,
+        );
+        if mgr.is_null() {
+            return Err("AAssetManager_fromJava mengembalikan null".to_string());
+        }
+        mgr as usize
+    };
+    #[cfg(not(target_os = "android"))]
+    let raw_ptr = 0usize;
+
+    if let Ok(mut guard) = am_store().lock() {
+        *guard = Some(StoredAssetManager {
+            _global_ref: global_ref,
+            raw_ptr,
+        });
+    }
+    log_info("NDK AAssetManager initialized (internal APK assets/ ready)");
+    crate::logger::log_info("NDK AAssetManager initialized OK");
+    Ok(())
+}
+
+pub fn has_aasset_manager() -> bool {
+    am_store()
+        .lock()
+        .map(|g| g.as_ref().map(|s| s.raw_ptr != 0).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn raw_asset_manager() -> *mut AAssetManager {
+    am_store()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.raw_ptr as *mut AAssetManager))
+        .unwrap_or(std::ptr::null_mut())
 }
 
 fn normalize_rel_key(raw: &str) -> String {
@@ -396,204 +477,170 @@ fn normalize_rel_key(raw: &str) -> String {
     while let Some(rest) = s.strip_prefix('/') {
         s = rest.to_string();
     }
+    while let Some(rest) = s.strip_prefix("assets/") {
+        s = rest.to_string();
+    }
     s
 }
 
-fn build_entry_index(archive: &mut ZipArchive<File>) -> HashMap<String, String> {
-    let mut map = HashMap::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            if entry.is_dir() {
-                continue;
-            }
-            let name = entry.name().to_string();
-            let norm = normalize_rel_key(&name).to_ascii_lowercase();
-            // Hanya indeks file aset / data di bawah assets/ agar lookup cepat dan hemat RAM
-            if norm.starts_with("assets/") {
-                map.insert(norm, name);
-            }
-        }
+fn candidate_aasset_keys(rel_path: &str) -> Vec<String> {
+    let norm = normalize_rel_key(rel_path);
+    let mut keys = Vec::with_capacity(6);
+    keys.push(norm.clone());
+    if !norm.starts_with("preload/") {
+        keys.push(format!("preload/{}", norm));
     }
-    map
-}
-
-pub fn clear_apk_sources() {
-    if let Ok(mut guard) = apk_store().lock() {
-        guard.clear();
-        log_info("APK/Split-APK registry cleared");
+    if !norm.starts_with("shared/") {
+        keys.push(format!("shared/{}", norm));
     }
-}
-
-pub fn add_apk_path(path: &str) -> Result<usize, AssetError> {
-    let file = File::open(path).map_err(|e| {
-        let msg = format!("Gagal membuka APK '{}': {}", path, e);
-        log_error(&msg);
-        AssetError::Io(e)
-    })?;
-    add_apk_file(file, path)
-}
-
-#[cfg(unix)]
-pub fn add_apk_fd(fd: std::os::unix::io::RawFd, label: &str) -> Result<usize, AssetError> {
-    use std::os::unix::io::FromRawFd;
-    if fd < 0 {
-        let msg = format!("FD APK tidak valid ({}) untuk '{}'", fd, label);
-        log_error(&msg);
-        return Err(AssetError::Zip(msg));
+    if !norm.starts_with("ui/") {
+        keys.push(format!("ui/{}", norm));
     }
-    let file = unsafe { File::from_raw_fd(fd) };
-    add_apk_file(file, label)
-}
-
-fn add_apk_file(file: File, label: &str) -> Result<usize, AssetError> {
-    let mut archive = ZipArchive::new(file).map_err(|e| {
-        let msg = format!("Gagal parse arsip ZIP/APK '{}': {}", label, e);
-        log_error(&msg);
-        AssetError::Zip(msg)
-    })?;
-    let entry_index = build_entry_index(&mut archive);
-    let count = entry_index.len();
-    if let Ok(mut guard) = apk_store().lock() {
-        guard.push(MountedApk {
-            label: label.to_string(),
-            archive,
-            entry_index,
-        });
+    if !norm.starts_with("gameplay/") {
+        keys.push(format!("gameplay/{}", norm));
     }
-    let m = format!("Mounted APK '{}' ({} indexed assets/)", label, count);
-    log_info(&m);
-    crate::logger::log_info(&m);
-    Ok(count)
-}
-
-pub fn has_apk_sources() -> bool {
-    apk_store()
-        .lock()
-        .map(|g| !g.is_empty())
-        .unwrap_or(false)
-}
-
-pub fn apk_sources_summary() -> String {
-    let guard = match apk_store().lock() {
-        Ok(g) => g,
-        Err(_) => return "APK lock error".to_string(),
-    };
-    if guard.is_empty() {
-        return "0 APK mounted".to_string();
-    }
-    let total_entries: usize = guard.iter().map(|a| a.entry_index.len()).sum();
-    let names: Vec<String> = guard
-        .iter()
-        .map(|a| {
-            Path::new(&a.label)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&a.label)
-                .to_string()
-        })
-        .collect();
-    format!("{} APK ({} assets): {}", guard.len(), total_entries, names.join(", "))
-}
-
-fn candidate_apk_keys(rel_path: &str) -> Vec<String> {
-    let norm = normalize_rel_key(rel_path).to_ascii_lowercase();
-    let mut keys = Vec::with_capacity(3);
-    if norm.starts_with("assets/") {
-        keys.push(norm.clone());
-    } else {
-        keys.push(format!("assets/{}", norm));
-        if !norm.starts_with("shared/") {
-            keys.push(format!("assets/shared/{}", norm));
-        }
-        keys.push(norm);
-    }
+    keys.push(format!("assets/{}", norm));
     keys
 }
 
-pub fn has_apk_asset(rel_path: &str) -> bool {
-    let keys = candidate_apk_keys(rel_path);
-    let guard = match apk_store().lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
-    for apk in guard.iter() {
-        for k in &keys {
-            if apk.entry_index.contains_key(k) {
-                return true;
-            }
-        }
-    }
-    false
+/// Reader streaming langsung dari AAsset (zero-copy seluruh file ke RAM).
+pub struct NdkAssetReader {
+    asset: *mut AAsset,
 }
 
-/// Baca file aset langsung dari base.apk / split_*.apk secara on-the-fly ke Vec<u8>
-/// tanpa mengekstraknya ke penyimpanan HP.
-pub fn read_apk_asset_bytes(rel_path: &str) -> Option<Vec<u8>> {
-    let keys = candidate_apk_keys(rel_path);
-    let mut guard = match apk_store().lock() {
-        Ok(g) => g,
-        Err(_) => return None,
-    };
-    for apk in guard.iter_mut() {
-        let matched_name = keys
-            .iter()
-            .find_map(|k| apk.entry_index.get(k).cloned());
-        if let Some(zip_name) = matched_name {
-            match apk.archive.by_name(&zip_name) {
-                Ok(mut entry) => {
-                    let mut buf = Vec::with_capacity(entry.size() as usize);
-                    if let Err(e) = entry.read_to_end(&mut buf) {
-                        log_error(&format!(
-                            "Gagal membaca '{}' dari APK '{}': {}",
-                            zip_name, apk.label, e
-                        ));
-                        continue;
-                    }
-                    return Some(buf);
-                }
-                Err(e) => {
-                    log_error(&format!(
-                        "Entry '{}' gagal dibuka di APK '{}': {}",
-                        zip_name, apk.label, e
-                    ));
-                }
+impl Read for NdkAssetReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.asset.is_null() || buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_os = "android")]
+        {
+            let n = unsafe {
+                AAsset_read(self.asset, buf.as_mut_ptr() as *mut c_void, buf.len())
+            };
+            if n < 0 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "AAsset_read failed",
+                ))
+            } else {
+                Ok(n as usize)
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(0)
+        }
+    }
+}
+
+impl Drop for NdkAssetReader {
+    fn drop(&mut self) {
+        #[cfg(target_os = "android")]
+        if !self.asset.is_null() {
+            unsafe { AAsset_close(self.asset) };
+            self.asset = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn open_raw_aasset(rel_path: &str) -> Option<*mut AAsset> {
+    let mgr = raw_asset_manager();
+    if mgr.is_null() {
+        return None;
+    }
+    for key in candidate_aasset_keys(rel_path) {
+        if let Ok(c_key) = CString::new(key) {
+            let asset = unsafe { AAssetManager_open(mgr, c_key.as_ptr(), AASSET_MODE_STREAMING) };
+            if !asset.is_null() {
+                return Some(asset);
             }
         }
     }
     None
 }
 
-fn scan_apk_archives(summary: &mut AssetScanSummary) {
-    let guard = match apk_store().lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    for apk in guard.iter() {
-        for name in apk.entry_index.values() {
-            let lower = name.to_ascii_lowercase();
-            let rel = name
-                .strip_prefix("assets/")
-                .unwrap_or(name.as_str())
-                .to_string();
-            if lower.ends_with(".json") {
-                summary.json_count += 1;
-                if summary.sample_chart.is_none() && lower.contains("chart") {
-                    summary.sample_chart = Some(rel);
-                } else if summary.sample_character.is_none() && lower.contains("character") {
-                    summary.sample_character = Some(rel);
-                } else if summary.sample_stage.is_none() && lower.contains("stage") {
-                    summary.sample_stage = Some(rel);
-                }
-            } else if lower.ends_with(".xml") {
-                summary.xml_count += 1;
-                if summary.sample_atlas.is_none() {
-                    summary.sample_atlas = Some(rel);
-                }
-            } else if lower.ends_with(".png") {
-                summary.png_count += 1;
-            }
+#[cfg(not(target_os = "android"))]
+fn open_raw_aasset(_rel_path: &str) -> Option<*mut AAsset> {
+    None
+}
+
+pub fn has_aasset(rel_path: &str) -> bool {
+    if let Some(asset) = open_raw_aasset(rel_path) {
+        #[cfg(target_os = "android")]
+        unsafe { AAsset_close(asset) };
+        let _ = asset;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn open_aasset_reader(rel_path: &str) -> Option<NdkAssetReader> {
+    open_raw_aasset(rel_path).map(|asset| NdkAssetReader { asset })
+}
+
+pub fn read_aasset_bytes(rel_path: &str) -> Option<Vec<u8>> {
+    let mut reader = open_aasset_reader(rel_path)?;
+    let mut buf = Vec::new();
+    match reader.read_to_end(&mut buf) {
+        Ok(_) => Some(buf),
+        Err(e) => {
+            log_error(&format!("Gagal baca AAsset '{}': {}", rel_path, e));
+            None
         }
     }
+}
+
+fn scan_aasset_dir_summary(summary: &mut AssetScanSummary) {
+    #[cfg(target_os = "android")]
+    {
+        let mgr = raw_asset_manager();
+        if mgr.is_null() {
+            return;
+        }
+        let dirs = [
+            "images",
+            "images/characters",
+            "images/mainmenu",
+            "data",
+            "shared/images",
+            "preload/images",
+            "ui",
+            "gameplay",
+            "",
+        ];
+        for dir in dirs {
+            let c_dir = match CString::new(dir) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            let ad = unsafe { AAssetManager_openDir(mgr, c_dir.as_ptr()) };
+            if ad.is_null() {
+                continue;
+            }
+            loop {
+                let name_ptr = unsafe { AAssetDir_getNextFileName(ad) };
+                if name_ptr.is_null() {
+                    break;
+                }
+                let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) }
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if name.ends_with(".json") {
+                    summary.json_count += 1;
+                } else if name.ends_with(".xml") {
+                    summary.xml_count += 1;
+                } else if name.ends_with(".png") {
+                    summary.png_count += 1;
+                }
+            }
+            unsafe { AAssetDir_close(ad) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = summary;
 }
 
 // ---------------------------------------------------------------------------
@@ -630,7 +677,7 @@ impl<'a> AssetLoader<'a> {
     }
 
     pub fn exists(&self) -> bool {
-        has_apk_sources() || self.root_dir.is_dir()
+        has_aasset_manager() || self.root_dir.is_dir()
     }
 
     pub fn ensure_exists(&self) -> Result<(), AssetError> {
@@ -774,15 +821,15 @@ impl<'a> AssetLoader<'a> {
             exists: true,
             ..Default::default()
         };
-        if has_apk_sources() {
-            scan_apk_archives(&mut summary);
+        if has_aasset_manager() {
+            scan_aasset_dir_summary(&mut summary);
         }
         if self.root_dir.is_dir() {
             Self::walk_dir(self.root_dir, self.root_dir, &mut summary);
         }
         let scan_msg = format!(
             "BYOA scan OK (apk={}, dir={}): json={}, xml={}, png={}",
-            apk_sources_summary(),
+            (if has_aasset_manager() { "AAssetManager(internal)" } else { "none" }),
             self.root_dir.display(),
             summary.json_count,
             summary.xml_count,
@@ -855,6 +902,23 @@ impl<'a> AssetLoader<'a> {
         out
     }
 
+    /// Cek cepat ketersediaan aset di mods/, APK/Split-APK (O(1) HashMap), atau disk lokal.
+    pub fn has_asset<P: AsRef<Path>>(&self, rel_path: P) -> bool {
+        let rel = rel_path.as_ref();
+        if let Some(mods_root) = self.mods_dir {
+            for mod_name in self.active_mods {
+                if mods_root.join(mod_name).join(rel).is_file() {
+                    return true;
+                }
+            }
+        }
+        let rel_str = rel.to_string_lossy();
+        if has_aasset(&rel_str) {
+            return true;
+        }
+        self.root_dir.join(rel).is_file()
+    }
+
     /// Baca file aset dengan prioritas: mods/ -> APK/Split-APK -> folder assets/ lokal.
     #[allow(dead_code)]
     pub fn read_asset_bytes<P: AsRef<Path>>(&self, rel_path: P) -> Result<Vec<u8>, AssetError> {
@@ -865,7 +929,7 @@ impl<'a> AssetLoader<'a> {
                 return Ok(bytes);
             }
         }
-        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
+        if let Some(bytes) = read_aasset_bytes(&rel_str) {
             return Ok(bytes);
         }
         let disk = self.root_dir.join(rel);
@@ -897,8 +961,8 @@ impl<'a> AssetLoader<'a> {
                 }
             }
         }
-        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
-            match serde_json::from_slice::<SongChart>(&bytes).map_err(AssetError::Json) {
+        if let Some(reader) = open_aasset_reader(&rel_str) {
+            match serde_json::from_reader::<_, SongChart>(BufReader::new(reader)).map_err(AssetError::Json) {
                 Ok(chart) => {
                     log_info(&format!("Parsed APK chart '{}'", rel_str));
                     return Ok(chart);
@@ -945,8 +1009,8 @@ impl<'a> AssetLoader<'a> {
                 }
             }
         }
-        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
-            match serde_json::from_slice::<CharacterData>(&bytes).map_err(AssetError::Json) {
+        if let Some(reader) = open_aasset_reader(&rel_str) {
+            match serde_json::from_reader::<_, CharacterData>(BufReader::new(reader)).map_err(AssetError::Json) {
                 Ok(character) => return Ok(character),
                 Err(e) => {
                     log_error(&format!("Character APK rusak '{}': {}", rel_str, e));
@@ -984,8 +1048,8 @@ impl<'a> AssetLoader<'a> {
                 }
             }
         }
-        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
-            match serde_json::from_slice::<StageData>(&bytes).map_err(AssetError::Json) {
+        if let Some(reader) = open_aasset_reader(&rel_str) {
+            match serde_json::from_reader::<_, StageData>(BufReader::new(reader)).map_err(AssetError::Json) {
                 Ok(stage) => return Ok(stage),
                 Err(e) => {
                     log_error(&format!("Stage APK rusak '{}': {}", rel_str, e));
@@ -1025,11 +1089,11 @@ impl<'a> AssetLoader<'a> {
                 }
             }
         }
-        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
-            match Self::parse_sparrow_reader(BufReader::new(Cursor::new(bytes))) {
+        if let Some(reader) = open_aasset_reader(&rel_str) {
+            match Self::parse_sparrow_reader(BufReader::new(reader)) {
                 Ok(atlas) => return Ok(atlas),
                 Err(e) => {
-                    log_error(&format!("Atlas XML APK rusak '{}': {}", rel_str, e));
+                    log_error(&format!("Atlas XML internal rusak '{}': {}", rel_str, e));
                     last_err = Some(e);
                 }
             }
@@ -1156,11 +1220,11 @@ impl<'a> AssetLoader<'a> {
                 }
             }
         }
-        if let Some(bytes) = read_apk_asset_bytes(&rel_str) {
-            match self.upload_png_reader_gl(Cursor::new(bytes)) {
+        if let Some(reader) = open_aasset_reader(&rel_str) {
+            match self.upload_png_reader_gl(reader) {
                 Ok(tex) => return Ok(tex),
                 Err(e) => {
-                    log_error(&format!("Tekstur PNG APK rusak '{}': {}", rel_str, e));
+                    log_error(&format!("Tekstur PNG internal rusak '{}': {}", rel_str, e));
                     last_err = Some(e);
                 }
             }

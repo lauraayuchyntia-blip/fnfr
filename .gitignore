@@ -9,3 +9,4 @@ app/src/main/jniLibs/
 rust-core/target/
 *.apk
 *.aab
+app/src/main/assets/

@@ -60,7 +60,7 @@ impl DecodedTrack {
             return Self::from_ogg_reader(BufReader::new(file), &path.display().to_string());
         }
         let rel = path.to_string_lossy();
-        if let Some(bytes) = crate::asset_loader::read_apk_asset_bytes(&rel) {
+        if let Some(bytes) = crate::asset_loader::read_aasset_bytes(&rel) {
             return Self::from_ogg_reader(std::io::Cursor::new(bytes), &rel);
         }
         Err(format!("File audio '{}' tidak ditemukan di disk maupun APK/Split-APK", path.display()))
@@ -294,7 +294,7 @@ impl AudioEngine {
         let target_rate = inst_raw.sample_rate;
 
         let voices_raw = match voices_path {
-            Some(p) if p.is_file() => Some(DecodedTrack::from_ogg_file(p)?),
+            Some(p) if p.is_file() || crate::asset_loader::has_aasset(&p.to_string_lossy()) => Some(DecodedTrack::from_ogg_file(p)?),
             Some(p) => {
                 log_info(&format!(
                     "Voices.ogg tidak ditemukan di '{}', lanjut hanya Inst.ogg",

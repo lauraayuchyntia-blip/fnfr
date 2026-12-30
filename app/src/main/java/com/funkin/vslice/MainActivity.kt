@@ -5,9 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
-import android.content.Intent
 import android.graphics.Color
-import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
@@ -48,7 +46,6 @@ class MainActivity : AppCompatActivity() {
         crashLogFile = File(externalBase, "crash_log.txt")
         installCrashHandler()
 
-        // Pasang panic hook & crash_log.txt Rust paling awal sebelum inisialisasi engine
         try {
             NativeBridge.nativeInitLogger(crashLogFile.absolutePath)
         } catch (t: Throwable) {
@@ -62,22 +59,12 @@ class MainActivity : AppCompatActivity() {
             val rustGreeting = NativeBridge.nativeInit()
             Log.i(TAG, "JNI bridge OK: $rustGreeting")
 
-            val assetsDirFile = File(externalBase, "assets")
-            NativeBridge.nativeSetAssetsDir(assetsDirFile.absolutePath)
+            // Serahkan Android AAssetManager internal APK langsung ke Rust (streaming, tanpa ekstrak)
+            val amOk = NativeBridge.nativeSetAssetManager(assets)
+            appendInfoLog("AAssetManager initialized: $amOk")
 
-            // Prioritas BYOA: langsung mount base.apk + split APK milik me.funkin.fnf
-            val apkResult = AssetBridge.mountFromInstalledPackage(this)
-            if (apkResult.mounted) {
-                Log.i(TAG, "BYOA APK mounted (${apkResult.apkCount} file): ${apkResult.sourceLabel} -> ${apkResult.summary}")
-                appendInfoLog("BYOA APK mounted (${apkResult.apkCount}): ${apkResult.sourceLabel} -> ${apkResult.summary}")
-            } else {
-                appendKotlinCrashLog("BYOA APK fallback: ${apkResult.errorMessage ?: "tidak ditemukan"}", RuntimeException("me.funkin.fnf not mounted"))
-                val diskScan = NativeBridge.nativeScanAssets()
-                Log.i(TAG, "BYOA disk fallback scan: $diskScan")
-                if (!assetsDirFile.isDirectory) {
-                    mainHandler.post { showApkPickerDialog(apkResult.errorMessage) }
-                }
-            }
+            val scanResult = NativeBridge.nativeScanAssets()
+            Log.i(TAG, "Internal assets scan: $scanResult")
 
             val modsDir = File(externalBase, "mods").absolutePath
             NativeBridge.nativeSetModsDir(modsDir)
@@ -145,7 +132,6 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: InterruptedException) {
                 }
             }
-            // Jangan langsung kill bila bukan error fatal di UI agar dialog Copy Log sempat tampil
             if (thread.name != "main" && previous != null) {
                 Log.e(TAG, "Background crash captured to ${crashLogFile.absolutePath}")
             }
@@ -377,70 +363,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-
-    private fun showApkPickerDialog(reason: String?) {
-        if (isFinishing || showingCrashDialog) return
-        val msg = buildString {
-            append("Friday Night Funkin' resmi (${AssetBridge.FNF_PACKAGE}) tidak ditemukan.")
-            if (!reason.isNullOrBlank()) {
-                append("\n\n")
-                append(reason)
-            }
-            append("\n\nPilih base.apk dan split APK (split_assets.apk / split_*_pack.apk) dari folder Download untuk membaca aset secara langsung tanpa ekstrak.")
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Pilih APK FNF (BYOA)")
-            .setMessage(msg)
-            .setPositiveButton("Pilih APK") { _, _ ->
-                try {
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(AssetBridge.createApkPickerIntent(), REQ_PICK_FNF_APKS)
-                } catch (t: Throwable) {
-                    val summary = appendKotlinCrashLog("Gagal membuka file picker APK", t)
-                    showFatalErrorDialog(summary)
-                }
-            }
-            .setNegativeButton("Nanti", null)
-            .show()
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION")
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_PICK_FNF_APKS || resultCode != RESULT_OK || data == null) return
-
-        val uris = mutableListOf<Uri>()
-        data.clipData?.let { clip ->
-            for (i in 0 until clip.itemCount) {
-                clip.getItemAt(i).uri?.let { uris.add(it) }
-            }
-        }
-        if (uris.isEmpty()) {
-            data.data?.let { uris.add(it) }
-        }
-
-        val result = AssetBridge.mountFromPickerUris(this, uris)
-        if (result.mounted) {
-            Toast.makeText(
-                this,
-                "BYOA OK: ${result.apkCount} APK dimuat",
-                Toast.LENGTH_LONG
-            ).show()
-            Log.i(TAG, "BYOA picker mounted: ${result.sourceLabel} -> ${result.summary}")
-        } else {
-            val errMsg = result.errorMessage ?: "Gagal membuka APK pilihan"
-            appendKotlinCrashLog(errMsg, RuntimeException("APK picker mount failed"))
-            showFatalErrorDialog(errMsg)
-        }
-    }
-
     companion object {
         private const val TAG = "FNFVSlice"
         private const val TOUCH_ACTION_DOWN = 0
         private const val TOUCH_ACTION_UP = 1
         private const val TOUCH_ACTION_MOVE = 2
         private const val TOUCH_ACTION_CANCEL = 3
-        private const val REQ_PICK_FNF_APKS = 4102
     }
 }
