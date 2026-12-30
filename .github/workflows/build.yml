@@ -100,6 +100,8 @@ jobs:
           rsync -a \
             --exclude='.git' \
             --exclude='.github' \
+            --exclude='.gitignore' \
+            --exclude='.gitattributes' \
             --exclude='exclude' \
             --exclude='*.fla' \
             --exclude='*.psd' \
@@ -120,7 +122,9 @@ jobs:
           validate-wrappers: false
 
       - name: Build Signed Release APK
-        run: gradle assembleRelease --stacktrace
+        run: |
+          rm -f app/src/main/java/com/funkin/vslice/AssetBridge.kt
+          gradle assembleRelease --stacktrace
 
       - name: Locate & verify signed APK (v1 + v2 for Android 10)
         id: find_apk
