@@ -28,11 +28,14 @@ import java.io.PrintWriter
 import java.io.StringWriter
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import org.videolan.libvlc.util.VLCVideoLayout
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var glSurfaceView: GLSurfaceView
     private lateinit var snapshotView: ImageView
+    private lateinit var videoLayout: VLCVideoLayout
+    private var cutscenePlayer: CutscenePlayer? = null
     private lateinit var crashLogFile: File
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastFrameBitmap: Bitmap? = null
@@ -102,6 +105,22 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(
             glSurfaceView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        videoLayout = VLCVideoLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        cutscenePlayer = CutscenePlayer(this, videoLayout) {
+            NativeBridge.nativeOnResume()
+            glSurfaceView.onResume()
+        }
+
+        root.addView(
+            videoLayout,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -283,6 +302,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cutscenePlayer?.release()
         if (isFinishing) {
             NativeBridge.nativeOnDestroy()
             lastFrameBitmap?.recycle()
@@ -294,6 +314,18 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         moveTaskToBack(true)
+    }
+
+    fun playCutscene(assetRelPath: String) {
+        mainHandler.post {
+            glSurfaceView.onPause()
+            NativeBridge.nativeOnPause()
+            val ok = cutscenePlayer?.playFromAsset(assetRelPath) ?: false
+            if (!ok) {
+                NativeBridge.nativeOnResume()
+                glSurfaceView.onResume()
+            }
+        }
     }
 
     private fun captureLastFrameForRecents() {

@@ -92,11 +92,15 @@ jobs:
             echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
           fi
 
-      - name: Clone & bundle official FNF assets (depth 1, not committed)
+      - name: Clone, optimize & bundle official FNF assets (mobile-sized, not committed)
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pngquant ffmpeg rsync > /dev/null
+
           rm -rf /tmp/funkin_assets app/src/main/assets
           mkdir -p app/src/main/assets
           git clone --depth 1 https://github.com/FunkinCrew/funkin.assets.git /tmp/funkin_assets
+
           rsync -a \
             --exclude='.git' \
             --exclude='.github' \
@@ -106,12 +110,35 @@ jobs:
             --exclude='*.fla' \
             --exclude='*.psd' \
             --exclude='*.xfl' \
+            --exclude='*.ase' \
+            --exclude='*.aseprite' \
+            --exclude='*.swf' \
+            --exclude='*.ai' \
+            --exclude='*.pdf' \
+            --exclude='*.zip' \
             --exclude='*.md' \
             --exclude='LICENSE*' \
             --exclude='README*' \
             /tmp/funkin_assets/ app/src/main/assets/
           rm -rf /tmp/funkin_assets
-          echo "=== Bundled app/src/main/assets/ ==="
+
+          echo "=== Asset size BEFORE optimization ==="
+          du -sh app/src/main/assets/
+
+          # 1. Kompres PNG pakai pngquant (resolusi asli tetap utuh agar koordinat XML 100% aman)
+          find app/src/main/assets -type f -iname "*.png" -print0 | \
+            xargs -0 -P "$(nproc)" -I {} sh -c 'pngquant --quality=65-85 --speed=3 --skip-if-larger --force --ext .png "{}" 2>/dev/null || true'
+
+          # 2. Kompres OGG besar (> 800 KB) ke Vorbis mobile (~96-112 kbps, 44.1 kHz)
+          find app/src/main/assets -type f -iname "*.ogg" -size +800k -print0 | \
+            xargs -0 -P "$(nproc)" -I {} sh -c 'tmp="{}.opt.ogg"; if ffmpeg -y -loglevel error -i "{}" -ar 44100 -c:a libvorbis -q:a 3 "$tmp" 2>/dev/null; then orig=$(stat -c%s "{}"); new=$(stat -c%s "$tmp"); if [ "$new" -lt "$orig" ]; then mv "$tmp" "{}"; else rm -f "$tmp"; fi; else rm -f "$tmp"; fi'
+
+
+          # 3. Kompres video cutscene MP4 (720p H.264 crf 28, AAC 96k) agar cerita tetap utuh & ukuran ringan
+          find app/src/main/assets -type f -iname "*.mp4" -print0 | \
+            xargs -0 -P "$(nproc)" -I {} sh -c 'tmp="{}.opt.mp4"; if ffmpeg -y -loglevel error -i "{}" -vf "scale=min(1280\,iw):-2" -c:v libx264 -preset fast -crf 28 -c:a aac -b:a 96k -movflags +faststart "$tmp" 2>/dev/null; then orig=$(stat -c%s "{}"); new=$(stat -c%s "$tmp"); if [ "$new" -lt "$orig" ]; then mv "$tmp" "{}"; else rm -f "$tmp"; fi; else rm -f "$tmp"; fi'
+
+          echo "=== Asset size AFTER optimization ==="
           ls -la app/src/main/assets/
           du -sh app/src/main/assets/
 

@@ -78,7 +78,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("ogg")
+        noCompress += listOf("ogg", "mp4")
     }
 
     lint {
@@ -91,5 +91,6 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("org.videolan.android:libvlc-all:3.6.5")
 
 }
