@@ -10,8 +10,9 @@ use lewton::inside_ogg::OggStreamReader;
 
 #[cfg(target_os = "android")]
 use oboe::{
-    AudioOutputCallback, AudioOutputStreamSafe, AudioStream, AudioStreamAsync, AudioStreamBuilder,
-    ContentType, DataCallbackResult, Output, PerformanceMode, SampleRateConversionQuality, SharingMode, Stereo, Usage,
+    AudioOutputCallback, AudioOutputStream, AudioOutputStreamSafe, AudioStream, AudioStreamAsync,
+    AudioStreamBase, AudioStreamBuilder, ContentType, DataCallbackResult, Output, PerformanceMode,
+    SampleRateConversionQuality, SharingMode, Stereo, Usage,
 };
 
 // ---------------------------------------------------------------------------
@@ -55,21 +56,30 @@ impl DecodedTrack {
     }
 
     fn from_ogg_file(path: &Path) -> Result<Self, String> {
-        let file = File::open(path)
-            .map_err(|e| format!("Gagal membuka file audio '{}': {}", path.display(), e))?;
-        let mut reader = OggStreamReader::new(BufReader::new(file))
-            .map_err(|e| format!("Gagal membaca header OGG '{}': {}", path.display(), e))?;
+        if let Ok(file) = File::open(path) {
+            return Self::from_ogg_reader(BufReader::new(file), &path.display().to_string());
+        }
+        let rel = path.to_string_lossy();
+        if let Some(bytes) = crate::asset_loader::read_apk_asset_bytes(&rel) {
+            return Self::from_ogg_reader(std::io::Cursor::new(bytes), &rel);
+        }
+        Err(format!("File audio '{}' tidak ditemukan di disk maupun APK/Split-APK", path.display()))
+    }
+
+    fn from_ogg_reader<R: std::io::Read + std::io::Seek>(src: R, label: &str) -> Result<Self, String> {
+        let mut reader = OggStreamReader::new(src)
+            .map_err(|e| format!("Gagal membaca header OGG '{}': {}", label, e))?;
 
         let sample_rate = reader.ident_hdr.audio_sample_rate;
         let channels = reader.ident_hdr.audio_channels as usize;
         if channels == 0 || sample_rate == 0 {
-            return Err(format!("Metadata OGG tidak valid: {}", path.display()));
+            return Err(format!("Metadata OGG tidak valid: {}", label));
         }
 
         let mut samples = Vec::new();
         while let Some(packet) = reader
             .read_dec_packet_itl()
-            .map_err(|e| format!("Gagal decode paket OGG '{}': {}", path.display(), e))?
+            .map_err(|e| format!("Gagal decode paket OGG '{}': {}", label, e))?
         {
             if channels == 1 {
                 for &s in &packet {
@@ -87,7 +97,7 @@ impl DecodedTrack {
 
         log_info(&format!(
             "Decoded OGG '{}' ({} Hz, {} ch, {} frames)",
-            path.display(),
+            label,
             sample_rate,
             channels,
             samples.len()

@@ -377,14 +377,19 @@ impl GameplayState {
     }
 
     fn process_missed_notes(&mut self, song_pos_ms: f64, audio: &mut AudioEngine) {
-        for note in &mut self.notes {
-            if !note.is_player || note.hit || note.missed {
+        let len = self.notes.len();
+        for i in 0..len {
+            let (is_player, hit, missed, time_ms, direction) = {
+                let n = &self.notes[i];
+                (n.is_player, n.hit, n.missed, n.time_ms, n.direction)
+            };
+            if !is_player || hit || missed {
                 continue;
             }
-            if song_pos_ms > note.time_ms + WINDOW_SHIT_MS {
-                note.missed = true;
-                self.apply_judgement(Judgement::Miss, note.direction, audio);
-            } else if note.time_ms > song_pos_ms {
+            if song_pos_ms > time_ms + WINDOW_SHIT_MS {
+                self.notes[i].missed = true;
+                self.apply_judgement(Judgement::Miss, direction, audio);
+            } else if time_ms > song_pos_ms {
                 break;
             }
         }
